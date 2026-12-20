@@ -21,7 +21,7 @@ on:
     - cron: "0 8 * * 1" # UTC 每周一 08:00
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   PYTHON_VERSION: "3.11"
@@ -70,6 +70,7 @@ jobs:
           LLM_BACKEND: github
           GITHUB_TOKEN: ${{ secrets.MODELS_TOKEN }}
           GITHUB_MODEL_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.model || 'gpt-4o' }}
+          QUERY: ${{ github.event_name == 'workflow_dispatch' && inputs.query || '' }}
         run: |
           echo "================================================"
           echo "Starting 6-Agent Optimization Analysis..."
@@ -82,7 +83,6 @@ jobs:
           # Keep going to allow artifacts to upload even if the analysis fails.
           set +e
 
-          QUERY="${{ github.event_name == 'workflow_dispatch' && inputs.query || '' }}"
           if [ -z "$QUERY" ]; then
             python agents/main.py --cli 2>&1 | tee analysis_output.txt
           else

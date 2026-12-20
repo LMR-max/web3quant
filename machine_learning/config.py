@@ -25,7 +25,8 @@ class Config:
 
     min_train_size: int = 24 * 60  # 60 days
     test_size: int = 24 * 14  # 14 days
-    step_size: int = 24 * 7  # 7 days
+    step_size: int = 24 * 14  # 14 days; must be >= test_size so test windows do not overlap
+    embargo_bars: int | None = None  # default: horizon_steps bars between train and test
 
     pca_components: int = 10
     seed: int = 42

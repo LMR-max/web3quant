@@ -169,14 +169,27 @@ class FactorResearch:
         factor_values = data.iloc[:, 0]
         returns = data.iloc[:, 1]
         
-        # 创建分组
-        labels = range(1, n_groups + 1)
-        factor_groups = pd.qcut(factor_values, q=n_groups, labels=labels)
+        # Causal groups: expanding percentile rank, not a full-sample qcut.
+        labels = list(range(1, n_groups + 1))
+        min_periods = max(20, n_groups * 5)
+        pct = factor_values.expanding(min_periods=min_periods).rank(pct=True)
+        raw = np.ceil(pct * n_groups).clip(1, n_groups)
+        factor_groups = raw.where(pct.notna())
+        factor_groups = factor_groups.dropna().astype(int)
+        returns = returns.loc[factor_groups.index]
+        if factor_groups.empty:
+            return pd.DataFrame({
+                'group': labels,
+                'mean_return': [np.nan] * n_groups,
+                'std': [np.nan] * n_groups,
+                'count': [0] * n_groups,
+                'sharpe': [np.nan] * n_groups,
+            })
         
         # 计算每组收益
-        group_returns = returns.groupby(factor_groups).mean()
-        group_counts = factor_groups.value_counts().sort_index()
-        group_std = returns.groupby(factor_groups).std()
+        group_returns = returns.groupby(factor_groups).mean().reindex(labels)
+        group_counts = factor_groups.value_counts().reindex(labels).fillna(0)
+        group_std = returns.groupby(factor_groups).std().reindex(labels)
         
         return pd.DataFrame({
             'group': labels,
@@ -206,7 +219,8 @@ class FactorResearch:
     def create_factor_composite(self, 
                                factors: Dict[str, pd.Series],
                                method: str = 'equal_weight',
-                               weights: Optional[Dict[str, float]] = None) -> pd.Series:
+                               weights: Optional[Dict[str, float]] = None,
+                               train_frac: float = 0.6) -> pd.Series:
         """
         创建复合因子
         
@@ -243,19 +257,23 @@ class FactorResearch:
                     composite = factor_df.mean(axis=1)
         
         elif method == 'pca':
-            # 主成分分析
+            # 主成分分析：scaler 和 PCA 只在训练段拟合，再变换全样本。
             from sklearn.decomposition import PCA
-            
-            # 标准化
+
+            n_train = max(2, int(len(factor_df) * float(train_frac)))
+            if n_train >= len(factor_df):
+                n_train = max(2, len(factor_df) - 1)
+            train_df = factor_df.iloc[:n_train]
+
             scaler = StandardScaler()
-            scaled_factors = scaler.fit_transform(factor_df)
-            
-            # PCA
+            scaler.fit(train_df)
+            scaled_all = scaler.transform(factor_df)
+
             pca = PCA(n_components=1)
-            composite_values = pca.fit_transform(scaled_factors)
+            pca.fit(scaler.transform(train_df))
+            composite_values = pca.transform(scaled_all)
             composite = pd.Series(composite_values.flatten(), index=factor_df.index)
-            
-            # 解释方差比
+
             print(f"第一主成分解释方差: {pca.explained_variance_ratio_[0]:.2%}")
         
         elif method == 'custom' and weights:

@@ -29,13 +29,17 @@
 
 项目基于 Python，建议使用虚拟环境：
 
-- 依赖核心：flask、flask-cors
-- 如需扩展研究能力，可按需安装数据与模型相关依赖
+```bash
+pip install -r requirements.txt
+```
+
+深度模型需要额外安装 `torch`。PPO 搜索需要 `gymnasium` 与 `sb3-contrib`。
 
 ### 3) 启动 Web 应用
 
 - 运行：python run_web.py
 - 浏览器访问：<http://localhost:5000>
+- 默认只监听 `127.0.0.1`，且 `debug` 关闭。如需改绑定地址或打开调试，设置环境变量 `WEB_HOST`、`WEB_PORT`、`WEB_DEBUG`。
 
 ---
 
@@ -80,6 +84,15 @@
 
 - 启动 Web：python run_web.py
 - 系统检查：python health_check.py
+- 测试：python -m pytest tests
+
+## 研究流程上的行为变化
+
+- 机器学习默认 walk-forward 的 `step_size` 与 `test_size` 相同，测试窗口不再重叠；训练集末端会去掉 `horizon_steps` 根 K 线作为 embargo。
+- 回测按换手计费，单资产分组使用扩展窗口分位数，Sharpe 使用策略自身收益并按时间间隔年化。
+- 因子搜索默认按时间做 60/20/20 切分：搜索和筛选只用训练+验证，锁定段只在最后评估一次。`--panel-rows` 现在保留最近 N 行再切分，而不是最早 N 行。
+- 选因子时默认不再取 IC 的绝对值；需要旧行为时加 `--use-abs-ic`。
+- 每次搜索会把全部试验（含失败）写到 `*.trials.jsonl`，并打印试验次数。
 
 ---
 

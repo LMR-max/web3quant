@@ -22,6 +22,7 @@ from sb3_contrib.common.wrappers import ActionMasker
 
 from alphagen_style.evaluation import EvalConfig, RegimeConfig, RewardConfig, TimeSplitConfig
 from alphagen_style.gym_env import GymMaskedAlphaEnv, GymObsConfig
+from alphagen_style.holdout import cap_recent_rows, split_panel_by_time, summarize_trials, write_trial_log
 from alphagen_style.masking import ActionSpace
 from alphagen_style.rl_env import EnvConfig
 
@@ -31,7 +32,10 @@ def main() -> None:
     ap.add_argument("--panel", required=True)
     ap.add_argument("--timesteps", type=int, default=2000)
     ap.add_argument("--max-depth", type=int, default=3)
-    ap.add_argument("--panel-rows", type=int, default=8000, help="Use head N rows for faster iterations")
+    ap.add_argument("--panel-rows", type=int, default=8000, help="If >0, keep the most recent N rows before the time split")
+    ap.add_argument("--lock-months", type=int, default=0)
+    ap.add_argument("--use-abs-ic", action="store_true")
+    ap.add_argument("--trials-log", default=None)
 
     ap.add_argument("--n-folds", type=int, default=3)
     ap.add_argument("--embargo-bars", type=int, default=60)
@@ -83,8 +87,13 @@ def main() -> None:
         df = df.set_index("timestamp")
 
     df = df.sort_index()
-    if args.panel_rows and args.panel_rows > 0:
-        df = df.iloc[: args.panel_rows].copy()
+    df = cap_recent_rows(df, int(args.panel_rows) if args.panel_rows else None)
+    holdout = split_panel_by_time(df, lock_months=(int(args.lock_months) or None))
+    df = holdout.search
+    print(
+        f"Holdout split: train={holdout.meta['n_train']} val={holdout.meta['n_val']} "
+        f"locked={holdout.meta['n_locked']} (training uses train+val only)"
+    )
 
     # Feature columns for DSL
     exclude_prefix = ("ret_",)
@@ -106,6 +115,7 @@ def main() -> None:
     reward_cfg = RewardConfig(
         mode=str(args.reward_mode),
         use_fold_median_ic=bool(args.use_fold_median_ic),
+        use_abs_ic=bool(args.use_abs_ic),
         w_fold_median_ic=float(args.w_fold_median_ic),
         w_degenerate=float(args.w_degenerate),
         min_unique_ratio=float(args.min_unique_ratio),
@@ -118,7 +128,7 @@ def main() -> None:
         trade_min_activity=int(args.trade_min_activity),
     )
 
-    env = GymMaskedAlphaEnv(
+    gym_env = GymMaskedAlphaEnv(
         panel=df,
         action_space=space,
         targets=targets,
@@ -131,7 +141,7 @@ def main() -> None:
     def mask_fn(_env):
         return _env.get_action_mask()
 
-    env = ActionMasker(env, mask_fn)
+    env = ActionMasker(gym_env, mask_fn)
 
     model = MaskablePPO(
         "MlpPolicy",
@@ -151,6 +161,12 @@ def main() -> None:
         out = os.path.join(os.getcwd(), f"maskable_ppo_btcusdt_depth{args.max_depth}_{args.timesteps}.zip")
     model.save(out)
     print(f"Saved: {out}")
+
+    trials_path = args.trials_log or (os.path.splitext(out)[0] + ".trials.jsonl")
+    write_trial_log(trials_path, gym_env.trial_log)
+    counts = summarize_trials(gym_env.trial_log)
+    print(f"Wrote trials: {trials_path}")
+    print(f"Trials: {counts['n_trials']} (ok={counts['n_ok']}, failed={counts['n_failed']})")
 
 
 if __name__ == "__main__":

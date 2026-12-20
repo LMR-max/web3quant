@@ -5,7 +5,7 @@
 - 从 parquet 读取行情
 - 构造 K 线因子 + 滚动特征
 - 预测 t+1h 或 t+1d 收益方向（涨/跌/区间）与收益回归
-- Walk-Forward 防止 data leakage
+- Walk-Forward 防止 data leakage（测试窗口默认不重叠，训练末端 embargo `horizon_steps` 根）
 - 产出评分 → 分层 → 简单回测
 
 ## 默认配置
@@ -19,6 +19,8 @@
 在项目根目录执行：
 
 - python -m machine_learning.run_pipeline
+
+默认 `features_lookbacks` 含 3，但峰度只在窗口长度 >= 4 时计算，避免 `ret_kurt_3` 全为 NaN 后 `dropna()` 删光样本。
 
 ## 实验矩阵
 

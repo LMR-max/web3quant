@@ -166,9 +166,13 @@ def winsorize(df: pd.DataFrame, x: Value, q: float = 0.01) -> pd.Series:
     qq = float(q)
     if not (0.0 <= qq < 0.5):
         raise DSLParseError(f"winsorize q must be in [0, 0.5), got {q}")
-    lo = float(s.quantile(qq)) if s.notna().any() else float("nan")
-    hi = float(s.quantile(1.0 - qq)) if s.notna().any() else float("nan")
-    return s.clip(lower=lo, upper=hi)
+    # Expanding quantiles use only data up to the current bar (no full-sample lookahead).
+    min_periods = 20
+    lo = s.expanding(min_periods=min_periods).quantile(qq)
+    hi = s.expanding(min_periods=min_periods).quantile(1.0 - qq)
+    clipped = s.clip(lower=lo, upper=hi)
+    # Before the expanding window is warm, leave the raw value unchanged.
+    return clipped.where(lo.notna() & hi.notna(), s)
 
 
 def decay_linear(df: pd.DataFrame, x: Value, window: int) -> pd.Series:

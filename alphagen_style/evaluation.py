@@ -155,33 +155,28 @@ def label_regimes(
         ret_1 = pd.Series(np.nan, index=df.index)
     vol = ret_1.rolling(cfg.vol_window, min_periods=max(5, cfg.vol_window // 3)).std()
     q1, q2 = cfg.vol_q
-    v1 = float(vol.quantile(q1)) if vol.notna().any() else float("nan")
-    v2 = float(vol.quantile(q2)) if vol.notna().any() else float("nan")
+    # Expanding quantiles: each bar is bucketed with history up to that bar only.
+    v1 = vol.expanding(min_periods=max(5, cfg.vol_window // 3)).quantile(q1)
+    v2 = vol.expanding(min_periods=max(5, cfg.vol_window // 3)).quantile(q2)
 
-    def vol_bucket(x: float) -> str:
-        if not np.isfinite(x):
-            return "na"
-        if np.isfinite(v1) and x <= v1:
-            return "low"
-        if np.isfinite(v2) and x <= v2:
-            return "mid"
-        return "high"
-
-    vol_b = vol.apply(vol_bucket)
+    vol_b = pd.Series("na", index=df.index, dtype=object)
+    finite_vol = vol.notna() & v1.notna() & v2.notna()
+    vol_b = vol_b.mask(finite_vol & (vol <= v1), "low")
+    vol_b = vol_b.mask(finite_vol & (vol > v1) & (vol <= v2), "mid")
+    vol_b = vol_b.mask(finite_vol & (vol > v2), "high")
 
     if funding_col in df.columns:
         fr = pd.to_numeric(df[funding_col], errors="coerce")
-        abs_thr = float(fr.abs().quantile(cfg.funding_abs_q)) if fr.notna().any() else float("nan")
+        abs_thr = fr.abs().expanding(min_periods=20).quantile(cfg.funding_abs_q)
 
-        def fund_bucket(x: float) -> str:
-            if not np.isfinite(x):
-                return "na"
-            sign = "pos" if x > 0 else ("neg" if x < 0 else "zero")
-            if np.isfinite(abs_thr) and abs(x) >= abs_thr and sign in ("pos", "neg"):
-                return f"{sign}_ext"
-            return sign
-
-        fund_b = fr.apply(fund_bucket)
+        fund_b = pd.Series("na", index=df.index, dtype=object)
+        finite_fr = fr.notna()
+        sign = pd.Series("zero", index=df.index, dtype=object)
+        sign = sign.mask(fr > 0, "pos")
+        sign = sign.mask(fr < 0, "neg")
+        fund_b = fund_b.mask(finite_fr, sign)
+        extreme = finite_fr & abs_thr.notna() & (fr.abs() >= abs_thr) & sign.isin(["pos", "neg"])
+        fund_b = fund_b.mask(extreme, sign + "_ext")
     else:
         fund_b = pd.Series("na", index=df.index)
 
@@ -206,7 +201,7 @@ class RewardConfig:
     """
 
     primary_target: Optional[str] = None
-    use_abs_ic: bool = True
+    use_abs_ic: bool = False
 
     # Reward mode
     # - ic: original IC-based objective
@@ -288,15 +283,15 @@ def _safe_corr(a: pd.Series, b: pd.Series, *, method: str = "pearson") -> float:
         return float("nan")
 
 
-def _zscore_series(x: pd.Series) -> pd.Series:
+def _zscore_series(x: pd.Series, *, min_periods: int = 20) -> pd.Series:
+    """Causal z-score using an expanding window (no full-sample mean/std)."""
     x = _safe_series(pd.to_numeric(x, errors="coerce"))
     if not x.notna().any():
         return x * np.nan
-    sd = float(x.std(ddof=1))
-    if not np.isfinite(sd) or sd == 0:
-        return x * np.nan
-    mu = float(x.mean())
-    return (x - mu) / sd
+    mu = x.expanding(min_periods=min_periods).mean()
+    sd = x.expanding(min_periods=min_periods).std(ddof=1)
+    z = (x - mu) / sd.replace(0.0, np.nan)
+    return z
 
 
 def _trade_sim_metrics(

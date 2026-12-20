@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from typing import Dict, List, Optional
 
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score, accuracy_score, f1_score
+from sklearn.metrics import mean_absolute_error, r2_score, accuracy_score, f1_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 
@@ -12,6 +12,7 @@ from .config import Config
 from .splits import walk_forward_splits
 from .models import build_models
 from .deep_models import get_model
+from .metrics import rmse, rolling_spearman
 
 try:
     import torch
@@ -88,11 +89,17 @@ def run_experiment_ml(
 
     data = pd.concat([x, y_reg, y_cls], axis=1)
     data = data.replace([np.inf, -np.inf], np.nan).dropna()
+    if data.empty:
+        raise ValueError(
+            "No rows remain after dropping NaN/inf features and labels. "
+            "Kurtosis features need lookback >= 4, and the input series must be long enough."
+        )
     x = data[x.columns]
     y_reg = data["future_ret"]
     y_cls = data["direction"]
 
     models = build_models(cfg.seed, only=models_only)
+    embargo_bars = cfg.horizon_steps if cfg.embargo_bars is None else int(cfg.embargo_bars)
 
     for model_name, model in models.items():
         fold_metrics: List[Dict] = []
@@ -104,6 +111,7 @@ def run_experiment_ml(
             test_size=cfg.test_size,
             step_size=cfg.step_size,
             train_window=cfg.train_window,
+            embargo_bars=embargo_bars,
         ):
             if cancel_cb and cancel_cb():
                 break
@@ -138,7 +146,7 @@ def run_experiment_ml(
             fold_metrics.append(
                 {
                     "mae": mean_absolute_error(y_test, pred),
-                    "rmse": mean_squared_error(y_test, pred, squared=False),
+                    "rmse": rmse(y_test, pred),
                     "r2": r2_score(y_test, pred),
                     "dir_acc": accuracy_score(direction_true, direction_pred),
                     "dir_f1": f1_score(direction_true, direction_pred, average="macro"),
@@ -157,7 +165,13 @@ def run_experiment_ml(
                 )
             )
 
+        if not preds_all:
+            raise ValueError(
+                "Walk-forward produced no predictions. "
+                "Check min_train_size, test_size, embargo, and sample length."
+            )
         preds_df = pd.concat(preds_all).sort_index()
+        preds_df = preds_df[~preds_df.index.duplicated(keep="last")]
         base_metrics = pd.DataFrame(fold_metrics).mean().to_dict()
         base_metrics.update(_ic_stats(preds_df))
         results[model_name] = {
@@ -174,6 +188,7 @@ def run_experiment_ml(
             test_size=cfg.test_size,
             step_size=cfg.step_size,
             train_window=cfg.train_window,
+            embargo_bars=embargo_bars,
         ):
             if cancel_cb and cancel_cb():
                 break
@@ -202,7 +217,7 @@ def run_experiment_ml(
             fold_metrics.append(
                 {
                     "mae": mean_absolute_error(y_test, pred),
-                    "rmse": mean_squared_error(y_test, pred, squared=False),
+                    "rmse": rmse(y_test, pred),
                     "r2": r2_score(y_test, pred),
                     "dir_acc": accuracy_score(direction_true, direction_pred),
                     "dir_f1": f1_score(direction_true, direction_pred, average="macro"),
@@ -221,7 +236,13 @@ def run_experiment_ml(
                 )
             )
 
+        if not preds_all:
+            raise ValueError(
+                "Walk-forward produced no IC-weight predictions. "
+                "Check min_train_size, test_size, embargo, and sample length."
+            )
         preds_df = pd.concat(preds_all).sort_index()
+        preds_df = preds_df[~preds_df.index.duplicated(keep="last")]
         base_metrics = pd.DataFrame(fold_metrics).mean().to_dict()
         base_metrics.update(_ic_stats(preds_df))
         results["IC_WEIGHT"] = {
@@ -235,8 +256,9 @@ def run_experiment_ml(
 def _make_sequences(x: np.ndarray, y: np.ndarray, seq_len: int) -> tuple[np.ndarray, np.ndarray]:
     xs = []
     ys = []
-    for i in range(seq_len, len(x)):
-        xs.append(x[i - seq_len : i])
+    # Window includes the current bar t; label is the forward return at t.
+    for i in range(seq_len - 1, len(x)):
+        xs.append(x[i - seq_len + 1 : i + 1])
         ys.append(y[i])
     return np.array(xs), np.array(ys)
 
@@ -269,7 +291,7 @@ def _make_test_sequences(
 def _ic_stats(preds: pd.DataFrame) -> Dict[str, float]:
     try:
         ic = preds["pred"].corr(preds["y_true"], method="spearman")
-        rolling = preds["pred"].rolling(100).corr(preds["y_true"], method="spearman")
+        rolling = rolling_spearman(preds["pred"], preds["y_true"], 100)
         icir = rolling.mean() / rolling.std() if rolling.std() not in (0, np.nan) else np.nan
         rolling = rolling.dropna()
         if len(rolling) > 1:
@@ -385,9 +407,15 @@ def run_experiment_deep(
 
     data = pd.concat([x, y_reg, y_cls], axis=1)
     data = data.replace([np.inf, -np.inf], np.nan).dropna()
+    if data.empty:
+        raise ValueError(
+            "No rows remain after dropping NaN/inf features and labels. "
+            "Kurtosis features need lookback >= 4, and the input series must be long enough."
+        )
     x = data[x.columns]
     y_reg = data["future_ret"]
     y_cls = data["direction"]
+    embargo_bars = cfg.horizon_steps if cfg.embargo_bars is None else int(cfg.embargo_bars)
 
     fold_metrics: List[Dict] = []
     preds_all = []
@@ -398,6 +426,7 @@ def run_experiment_deep(
         test_size=cfg.test_size,
         step_size=cfg.step_size,
         train_window=cfg.train_window,
+        embargo_bars=embargo_bars,
     ):
         if cancel_cb and cancel_cb():
             break
@@ -467,7 +496,7 @@ def run_experiment_deep(
         fold_metrics.append(
             {
                 "mae": mean_absolute_error(y_test_aligned, pred),
-                "rmse": mean_squared_error(y_test_aligned, pred, squared=False),
+                "rmse": rmse(y_test_aligned, pred),
                 "r2": r2_score(y_test_aligned, pred),
                 "dir_acc": accuracy_score(direction_true, direction_pred),
                 "dir_f1": f1_score(direction_true, direction_pred, average="macro"),
@@ -486,7 +515,11 @@ def run_experiment_deep(
             )
         )
 
-    preds_df = pd.concat(preds_all).sort_index() if preds_all else pd.DataFrame()
+    if preds_all:
+        preds_df = pd.concat(preds_all).sort_index()
+        preds_df = preds_df[~preds_df.index.duplicated(keep="last")]
+    else:
+        preds_df = pd.DataFrame()
     metrics = pd.DataFrame(fold_metrics).mean().to_dict() if fold_metrics else {}
     if not preds_df.empty:
         metrics.update(_ic_stats(preds_df))
