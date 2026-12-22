@@ -34,6 +34,13 @@ from alphagen_style.evaluation import (
     compute_reward,
     evaluate_factor_panel,
 )
+from alphagen_style.holdout import (
+    cap_recent_rows,
+    split_panel_by_time,
+    summarize_trials,
+    trial_record,
+    write_trial_log,
+)
 
 
 @dataclass(frozen=True)
@@ -400,7 +407,10 @@ def _select_diverse(
         warmup = int(expr_info.get("warmup_bars") or 0)
         s = series_cache.get(expr)
         if s is None:
-            s = _compute_factor_series(df, expr, warmup_bars=warmup)
+            try:
+                s = _compute_factor_series(df, expr, warmup_bars=warmup)
+            except Exception:
+                continue
             series_cache[expr] = s
         if s.empty:
             continue
@@ -438,7 +448,10 @@ def main() -> None:
     ap.add_argument("--panel", required=True, help="Panel CSV")
     ap.add_argument("--n", type=int, default=50, help="How many expressions to request from the LLM")
     ap.add_argument("--topk", type=int, default=20)
-    ap.add_argument("--panel-rows", type=int, default=12000)
+    ap.add_argument("--panel-rows", type=int, default=12000, help="If >0, keep the most recent N rows before the time split")
+    ap.add_argument("--lock-months", type=int, default=0, help="If >0 and the panel is long enough, lock the most recent N months")
+    ap.add_argument("--use-abs-ic", action="store_true", help="Allow abs(IC) during selection (off by default)")
+    ap.add_argument("--trials-log", default=None, help="JSONL path for every tried expression")
     ap.add_argument("--seed", type=int, default=7)
 
     ap.add_argument("--n-folds", type=int, default=3)
@@ -475,7 +488,8 @@ def main() -> None:
     ap.add_argument("--family-mode", choices=["set", "primary"], default="set")
     ap.add_argument("--max-per-family", type=int, default=2)
     ap.add_argument("--no-structure-dedupe", action="store_true")
-    ap.add_argument("--drop-error", action="store_true")
+    ap.add_argument("--drop-error", action="store_true", default=True, help="Drop expressions that failed evaluation (default)")
+    ap.add_argument("--keep-error", action="store_true", help="Keep failed expressions during diversity selection")
 
     # reward tuning (optional)
     ap.add_argument("--reward-mode", choices=["ic", "trade", "hybrid"], default="ic")
@@ -509,8 +523,14 @@ def main() -> None:
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
         df = df.set_index("timestamp")
     df = df.sort_index()
-    if args.panel_rows and args.panel_rows > 0:
-        df = df.iloc[: int(args.panel_rows)].copy()
+    df = cap_recent_rows(df, int(args.panel_rows) if args.panel_rows else None)
+    holdout = split_panel_by_time(df, lock_months=(int(args.lock_months) or None))
+    locked_df = holdout.locked
+    df = holdout.search
+    print(
+        f"Holdout split: train={holdout.meta['n_train']} val={holdout.meta['n_val']} "
+        f"locked={holdout.meta['n_locked']} (search uses train+val only)"
+    )
 
     # derive columns and targets
     exclude_prefix = ("ret_",)
@@ -528,7 +548,11 @@ def main() -> None:
         ic_method="spearman",
     )
 
-    reward_cfg = RewardConfig(mode=str(args.reward_mode), use_fold_median_ic=bool(args.use_fold_median_ic))
+    reward_cfg = RewardConfig(
+        mode=str(args.reward_mode),
+        use_fold_median_ic=bool(args.use_fold_median_ic),
+        use_abs_ic=bool(args.use_abs_ic),
+    )
 
     if args.w_fold_median_ic is not None:
         reward_cfg = RewardConfig(**{**reward_cfg.__dict__, "w_fold_median_ic": float(args.w_fold_median_ic)})
@@ -625,13 +649,15 @@ def main() -> None:
     # Validate and de-dup expressions early
     valid: List[str] = []
     seen: set[str] = set()
+    trials: List[Dict[str, object]] = []
     for e in exprs:
         e = e.strip().rstrip(";")
         if not e or e in seen:
             continue
         try:
             analyze_expr(e)
-        except Exception:
+        except Exception as ex:
+            trials.append(trial_record(e, status="parse_error", error=str(ex)))
             continue
         seen.add(e)
         valid.append(e)
@@ -643,6 +669,16 @@ def main() -> None:
     for e in valid:
         d = _score_expr(df, e, targets=targets, eval_cfg=eval_cfg, reward_cfg=reward_cfg)
         details[e] = d
+        rc = d.get("reward_components") or {}
+        err = rc.get("error") if isinstance(rc, dict) else None
+        trials.append(
+            trial_record(
+                e,
+                status="error" if err else "ok",
+                reward=float(d.get("reward", -10.0)),
+                error=str(err) if err else None,
+            )
+        )
 
     ranked = sorted(((e, float(details[e].get("reward", -10.0))) for e in details), key=lambda kv: kv[1], reverse=True)
 
@@ -691,7 +727,8 @@ def main() -> None:
                 continue
             try:
                 analyze_expr(e)
-            except Exception:
+            except Exception as ex:
+                trials.append(trial_record(e, status="parse_error", error=str(ex), extra={"stage": 2}))
                 continue
             seen.add(e)
             new_valid.append(e)
@@ -703,6 +740,17 @@ def main() -> None:
 
         for e in new_valid:
             details[e] = _score_expr(df, e, targets=targets, eval_cfg=eval_cfg, reward_cfg=reward_cfg)
+            rc = details[e].get("reward_components") or {}
+            err = rc.get("error") if isinstance(rc, dict) else None
+            trials.append(
+                trial_record(
+                    e,
+                    status="error" if err else "ok",
+                    reward=float(details[e].get("reward", -10.0)),
+                    error=str(err) if err else None,
+                    extra={"stage": 2},
+                )
+            )
 
         ranked = sorted(((e, float(details[e].get("reward", -10.0))) for e in details), key=lambda kv: kv[1], reverse=True)
 
@@ -718,7 +766,7 @@ def main() -> None:
         family_mode=str(args.family_mode),
         max_per_family=int(args.max_per_family),
         structure_dedupe=(not bool(args.no_structure_dedupe)),
-        drop_error=bool(args.drop_error),
+        drop_error=(not bool(args.keep_error)),
     )
 
     rows: List[Dict[str, object]] = []
@@ -769,8 +817,40 @@ def main() -> None:
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(out_details, f, ensure_ascii=False, indent=2)
 
+    # Final locked evaluation of selected expressions only.
+    locked_rows = []
+    if rows and len(locked_df) > 20:
+        for r in rows:
+            d = _score_expr(locked_df, str(r["expr"]), targets=targets, eval_cfg=eval_cfg, reward_cfg=reward_cfg)
+            locked_rows.append(
+                {
+                    "expr": r["expr"],
+                    "search_reward": r["reward"],
+                    "locked_reward": d.get("reward"),
+                    "locked_ic": (d.get("reward_components") or {}).get("ic"),
+                }
+            )
+            trials.append(
+                trial_record(
+                    str(r["expr"]),
+                    status="locked_eval",
+                    reward=float(d.get("reward", -10.0)),
+                    extra={"segment": "locked"},
+                )
+            )
+
+    trials_path = args.trials_log or os.path.splitext(out_json)[0] + ".trials.jsonl"
+    write_trial_log(trials_path, trials)
+    counts = summarize_trials(trials)
     print(f"Wrote: {out_csv}")
     print(f"Wrote: {out_json}")
+    print(f"Wrote trials: {trials_path}")
+    print(f"Trials: {counts['n_trials']} (ok={counts['n_ok']}, failed={counts['n_failed']})")
+    if locked_rows:
+        locked_path = os.path.splitext(out_json)[0] + ".locked.json"
+        with open(locked_path, "w", encoding="utf-8") as f:
+            json.dump(locked_rows, f, ensure_ascii=False, indent=2)
+        print(f"Wrote locked eval: {locked_path}")
     if rows:
         print("Top 5:")
         for r in rows[:5]:

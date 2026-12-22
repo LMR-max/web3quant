@@ -144,8 +144,8 @@ def get_alphagen_meta():
     path_arg = request.args.get('path')
     if path_arg:
         try:
-            full_path = os.path.abspath(path_arg)
-            if os.path.exists(full_path):
+            full_path = _resolve_alphagen_panel_path(path_arg)
+            if full_path.exists():
                 # Read just header
                 df = pd.read_csv(full_path, nrows=0)
                 cols = df.columns.tolist()
@@ -882,6 +882,16 @@ def _safe_join(base_dir: Path, rel_path: str) -> Path:
     return p
 
 
+def _path_is_within(target: Path, root: Path) -> bool:
+    """True if target is root or a descendant. Avoids string startswith prefix bugs."""
+    try:
+        target_r = target.resolve()
+        root_r = root.resolve()
+        return target_r == root_r or target_r.is_relative_to(root_r)
+    except (OSError, ValueError):
+        return False
+
+
 def _resolve_alphagen_panel_path(panel_path: str) -> Path:
     raw = str(panel_path or '').strip()
     if not raw:
@@ -897,9 +907,16 @@ def _resolve_alphagen_panel_path(panel_path: str) -> Path:
         (Path(project_root) / 'data_manager_storage').resolve(),
         _alphagen_base_dir().resolve(),
     ]
-    if not any((r == p) or (r in p.parents) for r in roots):
+    if not any(_path_is_within(p, r) for r in roots):
         raise ValueError('panel path outside allowed roots')
     return p
+
+
+def _web_run_settings():
+    host = os.environ.get('WEB_HOST', '127.0.0.1')
+    debug = str(os.environ.get('WEB_DEBUG', '')).strip().lower() in {'1', 'true', 'yes', 'on'}
+    port = int(os.environ.get('WEB_PORT', '5000'))
+    return host, port, debug
 
 
 def _parse_ts_value(v: Any) -> Optional[datetime]:
@@ -3719,7 +3736,7 @@ def api_local_data_integrity():
         safe_root = Path(os.path.join(os.getcwd(), 'data_manager_storage')).resolve()
         target_path = Path(file_path).resolve()
         
-        if not str(target_path).startswith(str(safe_root)):
+        if not _path_is_within(target_path, safe_root):
              return jsonify({'success': False, 'error': 'Access denied: Path outside storage root'}), 403
              
         report = DataIntegrityVerifier.verify_file(target_path, timeframe)
@@ -3745,7 +3762,7 @@ def api_local_delete_file():
         safe_root = Path(os.path.join(os.getcwd(), 'data_manager_storage')).resolve()
         target_path = Path(file_path).resolve()
 
-        if not str(target_path).startswith(str(safe_root)):
+        if not _path_is_within(target_path, safe_root):
             return jsonify({'success': False, 'error': 'Access denied: Path outside storage root'}), 403
 
         if not target_path.exists() or not target_path.is_file():
@@ -3780,7 +3797,7 @@ def api_local_convert_format():
 
         safe_root = Path(os.path.join(os.getcwd(), 'data_manager_storage')).resolve()
         target_path = Path(file_path).resolve()
-        if not str(target_path).startswith(str(safe_root)):
+        if not _path_is_within(target_path, safe_root):
             return jsonify({'success': False, 'error': 'Access denied: Path outside storage root'}), 403
         if not target_path.exists() or not target_path.is_file():
             return jsonify({'success': False, 'error': 'File not found'}), 404
@@ -4744,6 +4761,7 @@ def api_alphagen_train():
         panel = str(payload.get('panel') or '').strip()
         if not panel:
             return jsonify({'success': False, 'error': 'panel is required'}), 400
+        panel = str(_resolve_alphagen_panel_path(panel))
 
         timesteps = int(payload.get('timesteps') or 2000)
         max_depth = int(payload.get('max_depth') or 3)
@@ -4833,6 +4851,7 @@ def api_alphagen_export_topk():
             return jsonify({'success': False, 'error': 'model is required'}), 400
         if not panel:
             return jsonify({'success': False, 'error': 'panel is required'}), 400
+        panel = str(_resolve_alphagen_panel_path(panel))
 
         episodes = int(payload.get('episodes') or 200)
         topk = int(payload.get('topk') or 50)
@@ -5282,6 +5301,7 @@ def api_alphagen_evaluate():
         from alphagen_style.dsl import analyze_expr, eval_expr
         from alphagen_style.evaluation import EvalConfig, RegimeConfig, RewardConfig, TimeSplitConfig, compute_reward, evaluate_factor_panel
 
+        panel = str(_resolve_alphagen_panel_path(panel))
         df = pd.read_csv(panel)
         if 'timestamp' in df.columns:
             df['timestamp'] = pd.to_datetime(df['timestamp'], utc=True, errors='coerce')
@@ -5912,7 +5932,7 @@ def api_local_repair_gap():
         safe_root = Path(os.path.join(os.getcwd(), 'data_manager_storage')).resolve()
         target_path = Path(file_path).resolve()
         
-        if not str(target_path).startswith(str(safe_root)):
+        if not _path_is_within(target_path, safe_root):
              return jsonify({'success': False, 'error': 'Access denied'}), 403
              
         if not target_path.exists():
@@ -6249,9 +6269,10 @@ if __name__ == '__main__':
     logger.info(f"Open browser at: http://localhost:5000")
     
     # 运行 Flask 应用
+    host, port, debug = _web_run_settings()
     app.run(
-        host='0.0.0.0',
-        port=5000,
-        debug=True,
+        host=host,
+        port=port,
+        debug=debug,
         use_reloader=False
     )

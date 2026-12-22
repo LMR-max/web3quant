@@ -56,6 +56,7 @@ class MaskedAlphaEnv:
         self._cache_size = int(cache_size)
         self._reward_cache: Dict[str, float] = {}
         self._cache_fifo: List[str] = []
+        self.trial_log: List[Dict[str, object]] = []
 
     def reset(self, *, seed: Optional[int] = None) -> Tuple[Dict[str, object], Dict[str, object]]:
         if seed is not None:
@@ -115,8 +116,11 @@ class MaskedAlphaEnv:
     def _score_expr(self, expr: str) -> float:
         # small cache
         if expr in self._reward_cache:
-            return self._reward_cache[expr]
+            reward = self._reward_cache[expr]
+            self.trial_log.append({"expr": expr, "status": "cached", "reward": reward, "error": None})
+            return reward
 
+        error = None
         try:
             info = analyze_expr(expr)
             df = self.panel.copy()
@@ -134,9 +138,14 @@ class MaskedAlphaEnv:
             )
             r = compute_reward(res, cfg=self.reward_cfg)
             reward = float(r["reward"])
-        except Exception:
+            status = "ok"
+        except Exception as e:
             # Never crash training because an expression is numerically bad.
             reward = -10.0
+            status = "error"
+            error = f"{type(e).__name__}: {e}"
+
+        self.trial_log.append({"expr": expr, "status": status, "reward": reward, "error": error})
 
         # maintain cache
         self._reward_cache[expr] = reward

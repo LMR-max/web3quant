@@ -37,7 +37,10 @@ def build_features(df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         z_std = close.rolling(lb).std().replace(0, np.nan)
         features[f"zscore_{lb}"] = (close - z_mean) / z_std
         features[f"ret_skew_{lb}"] = features["ret_1"].rolling(lb).skew()
-        features[f"ret_kurt_{lb}"] = features["ret_1"].rolling(lb).kurt()
+        # Sample kurtosis needs at least 4 observations; rolling(3).kurt() is all NaN
+        # and dropna() would then delete every row.
+        if lb >= 4:
+            features[f"ret_kurt_{lb}"] = features["ret_1"].rolling(lb).kurt()
 
     # lagged returns
     for lag in cfg.return_lags:

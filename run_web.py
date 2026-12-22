@@ -41,11 +41,13 @@ if __name__ == '__main__':
         logger.info("按 Ctrl+C 停止服务器")
         logger.info("=" * 60)
         
-        # 运行应用
+        # 运行应用。默认只监听本机并关闭 debug，避免把调试器暴露到局域网。
+        from web_app import _web_run_settings
+        host, port, debug = _web_run_settings()
         app.run(
-            host='0.0.0.0',
-            port=5000,
-            debug=True,
+            host=host,
+            port=port,
+            debug=debug,
             use_reloader=False
         )
     except Exception as e:

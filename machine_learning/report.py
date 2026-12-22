@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import pandas as pd
 
+from .metrics import rolling_spearman
+
 
 def save_results(results: dict, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -24,7 +26,7 @@ def save_results(results: dict, out_dir: Path) -> None:
             # rolling IC (Spearman)
             try:
                 window = 100
-                ic_series = preds["pred"].rolling(window).corr(preds["y_true"], method="spearman")
+                ic_series = rolling_spearman(preds["pred"], preds["y_true"], window)
                 ic_series.to_frame("ic").to_parquet(out_dir / f"ic_{model_name}.parquet")
             except Exception:
                 pass

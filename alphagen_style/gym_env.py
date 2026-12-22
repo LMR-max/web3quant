@@ -90,3 +90,7 @@ class GymMaskedAlphaEnv(gym.Env):
     def get_action_mask(self) -> np.ndarray:
         # sb3-contrib ActionMasker will call this.
         return self._core.action_masks().astype(bool)
+
+    @property
+    def trial_log(self):
+        return self._core.trial_log
